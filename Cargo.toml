@@ -53,3 +53,9 @@ path = "examples/test_usm.rs"
 
 [profile.release]
 lto = "thin"
+# Keep the linker's output as it is. Cargo's default release profile runs the
+# platform `strip` tool on it, and on macOS the stripped library can come out
+# with a symbol string table that is not 8-byte aligned, which the macOS 27
+# loader refuses to load ("mis-aligned LINKEDIT string pool"): the 0.3.7
+# wheels cannot be imported there. Costs about 0.5 MB per Linux wheel.
+strip = "none"
