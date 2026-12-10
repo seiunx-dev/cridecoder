@@ -235,8 +235,8 @@ fn hfr_spectra_average(
         if band >= HCA_SAMPLES_PER_SUBFRAME {
             break;
         }
-        for subframe in 0..HCA_SUBFRAMES {
-            sum += channel.spectra[subframe][band].abs();
+        for spectra in &channel.spectra {
+            sum += spectra[band].abs();
         }
         count += HCA_SUBFRAMES;
         band += 1;
@@ -259,8 +259,8 @@ fn hfr_source_average(
             break;
         }
         let source_band = hfr_start_band - band - 1;
-        for subframe in 0..HCA_SUBFRAMES {
-            sum += channel.scaled_spectra[source_band][subframe].abs();
+        for value in &channel.scaled_spectra[source_band] {
+            sum += value.abs();
         }
         count += HCA_SUBFRAMES;
         band += 1;
@@ -594,12 +594,12 @@ impl HcaEncoder {
 
     fn pcm_to_float(&mut self, samples: &[f32]) {
         let channels = self.config.channels as usize;
-        for c in 0..channels {
-            for sf in 0..HCA_SUBFRAMES {
-                for i in 0..HCA_SAMPLES_PER_SUBFRAME {
+        for (c, channel) in self.channel[..channels].iter_mut().enumerate() {
+            for (sf, wave) in channel.wave.iter_mut().enumerate() {
+                for (i, value) in wave.iter_mut().enumerate() {
                     let frame_index = sf * HCA_SAMPLES_PER_SUBFRAME + i;
                     let sample_index = frame_index * channels + c;
-                    self.channel[c].wave[sf][i] = samples
+                    *value = samples
                         .get(sample_index)
                         .copied()
                         .unwrap_or(0.0)
@@ -668,8 +668,8 @@ impl HcaEncoder {
             let coded_count = self.channel[c].coded_count;
             for b in 0..coded_count {
                 let mut max_value = 0.0f32;
-                for sf in 0..HCA_SUBFRAMES {
-                    max_value = max_value.max(self.channel[c].spectra[sf][b].abs());
+                for spectra in &self.channel[c].spectra {
+                    max_value = max_value.max(spectra[b].abs());
                 }
                 self.channel[c].scale_factors[b] = find_scale_factor(max_value);
             }
@@ -914,8 +914,7 @@ impl HcaEncoder {
     fn calculate_used_bits(&self, noise_level: i32, eval_boundary: i32) -> usize {
         let mut length = 16 + 16 + 16;
 
-        for c in 0..self.config.channels as usize {
-            let channel = &self.channel[c];
+        for channel in &self.channel[..self.config.channels as usize] {
             length += channel.header_length_bits;
 
             for band in 0..channel.coded_count {
@@ -986,12 +985,12 @@ impl HcaEncoder {
         for c in 0..self.config.channels as usize {
             self.write_scale_factors(&mut bits, c);
             if self.channel[c].channel_type == ChannelType::StereoSecondary {
-                for sf in 0..HCA_SUBFRAMES {
-                    bits.write(self.channel[c].intensity[sf] as u32, 4);
+                for &intensity in &self.channel[c].intensity {
+                    bits.write(intensity as u32, 4);
                 }
             } else if self.hfr_group_count > 0 {
-                for group in 0..self.hfr_group_count as usize {
-                    bits.write(self.channel[c].hfr_scales[group] as u32, 6);
+                for &scale in &self.channel[c].hfr_scales[..self.hfr_group_count as usize] {
+                    bits.write(scale as u32, 6);
                 }
             }
         }
@@ -1023,8 +1022,8 @@ impl HcaEncoder {
         }
 
         if delta_bits == 6 {
-            for band in 0..channel.coded_count {
-                writer.write(channel.scale_factors[band] as u32, 6);
+            for &scale_factor in &channel.scale_factors[..channel.coded_count] {
+                writer.write(scale_factor as u32, 6);
             }
             return;
         }
@@ -1084,13 +1083,13 @@ fn mdct_transform(channel: &mut ChannelEncodeState, subframe: usize) {
         scratch[half + i] = c - d;
     }
 
-    for k in 0..HCA_SAMPLES_PER_SUBFRAME {
+    for (k, spectrum) in channel.spectra[subframe].iter_mut().enumerate() {
         let mut sum = 0.0f32;
         for (n, &sample) in scratch.iter().enumerate() {
             let angle = PI / HCA_SAMPLES_PER_SUBFRAME as f32 * (n as f32 + 0.5) * (k as f32 + 0.5);
             sum += sample * angle.cos();
         }
-        channel.spectra[subframe][k] = sum * 0.125;
+        *spectrum = sum * 0.125;
     }
 
     channel
