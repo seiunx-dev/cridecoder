@@ -13,6 +13,8 @@ pub use builder::{
     AcbBuilder, AfsArchiveBuilder, BuilderError, ColumnDef, TrackInput, UtfTableBuilder,
 };
 pub use consts::*;
+#[cfg(feature = "python")]
+pub(crate) use decode::decode_acb_waveforms_to_memory;
 pub use decode::{
     decode_acb_to_wav, decode_acb_to_wav_from_file, decode_acb_to_wav_from_file_parallel,
     decode_acb_to_wav_parallel, decode_acb_to_wav_to_memory, decode_acb_to_wav_to_memory_parallel,
