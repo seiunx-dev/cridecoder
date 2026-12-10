@@ -1,6 +1,6 @@
 [package]
 name = "cridecoder"
-version = "0.3.7"
+version = "0.3.8"
 edition = "2021"
 description = "CRI codec library for ACB/AWB, HCA audio, and USM video extraction"
 license = "MIT"
@@ -53,3 +53,10 @@ path = "examples/test_usm.rs"
 
 [profile.release]
 lto = "thin"
+# Keep the linker's output as it is. Cargo's default release profile runs the
+# platform `strip` tool on it, and the `strip` shipped with Xcode 27 can leave
+# the symbol string table off an 8-byte boundary, which the macOS 27 loader
+# refuses to load ("mis-aligned LINKEDIT string pool"). That breaks builds
+# from source there, including the sdist build pip falls back to when PyPI has
+# no wheel for the interpreter. Costs about 0.5 MB per Linux wheel.
+strip = "none"

@@ -10,8 +10,9 @@ use super::decoder::{
     assign_stereo_channel_types, crc16_checksum, ChannelType, HCA_MAX_CHANNELS,
     HCA_SAMPLES_PER_FRAME, HCA_SAMPLES_PER_SUBFRAME, HCA_SUBFRAMES, HCA_VERSION_200,
 };
+use super::imdct::dct4;
 use super::tables::{DEQUANTIZER_SCALING_TABLE, IMDCT_WINDOW, MAX_BIT_TABLE};
-use std::f32::consts::{PI, SQRT_2};
+use std::f32::consts::SQRT_2;
 use std::io::{self, Seek, Write};
 use std::sync::LazyLock;
 use thiserror::Error;
@@ -182,7 +183,15 @@ struct ChannelEncodeState {
     scale_factor_delta_bits: u8,
     header_length_bits: usize,
     mdct_previous: [f32; HCA_SAMPLES_PER_SUBFRAME],
+    /// Per-frame memo of `spectral_bit_count(band, resolution)`, or
+    /// `BAND_BITS_UNSET`. The bit-budget searches re-evaluate the same
+    /// (band, resolution) pairs many times; `scale_spectra` invalidates it.
+    band_bits: [[u8; 16]; HCA_SAMPLES_PER_SUBFRAME],
 }
+
+/// Sentinel for an unfilled `band_bits` slot. Real counts top out at
+/// 8 subframes * 12 bits = 96.
+const BAND_BITS_UNSET: u8 = u8::MAX;
 
 impl Default for ChannelEncodeState {
     fn default() -> Self {
@@ -201,6 +210,7 @@ impl Default for ChannelEncodeState {
             scale_factor_delta_bits: 0,
             header_length_bits: 0,
             mdct_previous: [0.0; HCA_SAMPLES_PER_SUBFRAME],
+            band_bits: [[BAND_BITS_UNSET; 16]; HCA_SAMPLES_PER_SUBFRAME],
         }
     }
 }
@@ -235,8 +245,8 @@ fn hfr_spectra_average(
         if band >= HCA_SAMPLES_PER_SUBFRAME {
             break;
         }
-        for subframe in 0..HCA_SUBFRAMES {
-            sum += channel.spectra[subframe][band].abs();
+        for spectra in &channel.spectra {
+            sum += spectra[band].abs();
         }
         count += HCA_SUBFRAMES;
         band += 1;
@@ -259,8 +269,8 @@ fn hfr_source_average(
             break;
         }
         let source_band = hfr_start_band - band - 1;
-        for subframe in 0..HCA_SUBFRAMES {
-            sum += channel.scaled_spectra[source_band][subframe].abs();
+        for value in &channel.scaled_spectra[source_band] {
+            sum += value.abs();
         }
         count += HCA_SUBFRAMES;
         band += 1;
@@ -289,6 +299,21 @@ fn spectral_bit_count(channel: &ChannelEncodeState, band: usize, resolution: usi
             QUANTIZE_SPECTRUM_BITS[resolution][quantized.clamp(0, 15) as usize] as usize
         })
         .sum()
+}
+
+/// `spectral_bit_count` through the channel's per-frame memo.
+fn cached_spectral_bit_count(
+    channel: &mut ChannelEncodeState,
+    band: usize,
+    resolution: usize,
+) -> usize {
+    let cached = channel.band_bits[band][resolution];
+    if cached != BAND_BITS_UNSET {
+        return cached as usize;
+    }
+    let bits = spectral_bit_count(channel, band, resolution);
+    channel.band_bits[band][resolution] = bits as u8;
+    bits
 }
 
 /// HCA encoder.
@@ -594,12 +619,12 @@ impl HcaEncoder {
 
     fn pcm_to_float(&mut self, samples: &[f32]) {
         let channels = self.config.channels as usize;
-        for c in 0..channels {
-            for sf in 0..HCA_SUBFRAMES {
-                for i in 0..HCA_SAMPLES_PER_SUBFRAME {
+        for (c, channel) in self.channel[..channels].iter_mut().enumerate() {
+            for (sf, wave) in channel.wave.iter_mut().enumerate() {
+                for (i, value) in wave.iter_mut().enumerate() {
                     let frame_index = sf * HCA_SAMPLES_PER_SUBFRAME + i;
                     let sample_index = frame_index * channels + c;
-                    self.channel[c].wave[sf][i] = samples
+                    *value = samples
                         .get(sample_index)
                         .copied()
                         .unwrap_or(0.0)
@@ -668,8 +693,8 @@ impl HcaEncoder {
             let coded_count = self.channel[c].coded_count;
             for b in 0..coded_count {
                 let mut max_value = 0.0f32;
-                for sf in 0..HCA_SUBFRAMES {
-                    max_value = max_value.max(self.channel[c].spectra[sf][b].abs());
+                for spectra in &self.channel[c].spectra {
+                    max_value = max_value.max(spectra[b].abs());
                 }
                 self.channel[c].scale_factors[b] = find_scale_factor(max_value);
             }
@@ -692,6 +717,8 @@ impl HcaEncoder {
                     };
                 }
             }
+            // The scaled spectra changed, so every memoized bit count is stale.
+            self.channel[c].band_bits = [[BAND_BITS_UNSET; 16]; HCA_SAMPLES_PER_SUBFRAME];
         }
     }
 
@@ -839,7 +866,7 @@ impl HcaEncoder {
         Ok(level as u32)
     }
 
-    fn binary_search_level(&self, available_bits: usize, mut low: i32, mut high: i32) -> i32 {
+    fn binary_search_level(&mut self, available_bits: usize, mut low: i32, mut high: i32) -> i32 {
         let max = high;
         let mut mid_value = 0usize;
 
@@ -862,7 +889,7 @@ impl HcaEncoder {
     }
 
     fn calculate_evaluation_boundary(
-        &self,
+        &mut self,
         acceptable_noise_level: u32,
     ) -> Result<u32, HcaEncoderError> {
         if acceptable_noise_level == 0 {
@@ -881,7 +908,7 @@ impl HcaEncoder {
     }
 
     fn binary_search_boundary(
-        &self,
+        &mut self,
         available_bits: usize,
         noise_level: i32,
         mut low: i32,
@@ -911,11 +938,10 @@ impl HcaEncoder {
         }
     }
 
-    fn calculate_used_bits(&self, noise_level: i32, eval_boundary: i32) -> usize {
+    fn calculate_used_bits(&mut self, noise_level: i32, eval_boundary: i32) -> usize {
         let mut length = 16 + 16 + 16;
 
-        for c in 0..self.config.channels as usize {
-            let channel = &self.channel[c];
+        for channel in &mut self.channel[..self.config.channels as usize] {
             length += channel.header_length_bits;
 
             for band in 0..channel.coded_count {
@@ -925,7 +951,7 @@ impl HcaEncoder {
                     noise_level
                 };
                 let resolution = calculate_resolution(channel.scale_factors[band], noise) as usize;
-                length += spectral_bit_count(channel, band, resolution);
+                length += cached_spectral_bit_count(channel, band, resolution);
             }
         }
 
@@ -986,12 +1012,12 @@ impl HcaEncoder {
         for c in 0..self.config.channels as usize {
             self.write_scale_factors(&mut bits, c);
             if self.channel[c].channel_type == ChannelType::StereoSecondary {
-                for sf in 0..HCA_SUBFRAMES {
-                    bits.write(self.channel[c].intensity[sf] as u32, 4);
+                for &intensity in &self.channel[c].intensity {
+                    bits.write(intensity as u32, 4);
                 }
             } else if self.hfr_group_count > 0 {
-                for group in 0..self.hfr_group_count as usize {
-                    bits.write(self.channel[c].hfr_scales[group] as u32, 6);
+                for &scale in &self.channel[c].hfr_scales[..self.hfr_group_count as usize] {
+                    bits.write(scale as u32, 6);
                 }
             }
         }
@@ -1023,8 +1049,8 @@ impl HcaEncoder {
         }
 
         if delta_bits == 6 {
-            for band in 0..channel.coded_count {
-                writer.write(channel.scale_factors[band] as u32, 6);
+            for &scale_factor in &channel.scale_factors[..channel.coded_count] {
+                writer.write(scale_factor as u32, 6);
             }
             return;
         }
@@ -1084,14 +1110,11 @@ fn mdct_transform(channel: &mut ChannelEncodeState, subframe: usize) {
         scratch[half + i] = c - d;
     }
 
-    for k in 0..HCA_SAMPLES_PER_SUBFRAME {
-        let mut sum = 0.0f32;
-        for (n, &sample) in scratch.iter().enumerate() {
-            let angle = PI / HCA_SAMPLES_PER_SUBFRAME as f32 * (n as f32 + 0.5) * (k as f32 + 0.5);
-            sum += sample * angle.cos();
-        }
-        channel.spectra[subframe][k] = sum * 0.125;
-    }
+    // Forward DCT-IV through the decoder's factorized kernel: the same
+    // transform as the direct `0.125 * sum(x[n] * cos(..))` form, in
+    // O(N log N) instead of N^2 `cos()` calls per subframe.
+    dct4(&mut scratch);
+    channel.spectra[subframe].copy_from_slice(&scratch);
 
     channel
         .mdct_previous
@@ -1270,6 +1293,92 @@ pub fn encode_wav_to_hca<W: Write + Seek>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f32::consts::PI;
+
+    /// Deterministic multi-tone test signal (interleaved), loud enough to
+    /// exercise every quantizer resolution.
+    fn tone_mix(sample_rate: u32, channels: usize, frames: usize) -> Vec<f32> {
+        let mut out = Vec::with_capacity(frames * channels);
+        for i in 0..frames {
+            let t = i as f32 / sample_rate as f32;
+            for c in 0..channels {
+                let detune = 1.0 + 0.01 * c as f32;
+                out.push(
+                    0.35 * (2.0 * PI * 440.0 * detune * t).sin()
+                        + 0.2 * (2.0 * PI * 1_250.0 * detune * t).sin()
+                        + 0.1 * (2.0 * PI * 5_300.0 * t).sin(),
+                );
+            }
+        }
+        out
+    }
+
+    /// Signal-to-noise ratio in dB of `decoded` against `source`.
+    fn snr_db(source: &[f32], decoded: &[f32]) -> f64 {
+        let n = source.len().min(decoded.len());
+        let (mut signal, mut noise) = (0.0f64, 0.0f64);
+        for (&a, &b) in source[..n].iter().zip(&decoded[..n]) {
+            signal += (a as f64) * (a as f64);
+            noise += (a as f64 - b as f64) * (a as f64 - b as f64);
+        }
+        10.0 * (signal / noise).log10()
+    }
+
+    #[test]
+    fn test_mdct_matches_direct_dct4() {
+        // The factorized kernel must equal the direct O(N^2) definition the
+        // encoder used to evaluate: 0.125 * sum(x[n] * cos(pi/N (n+.5)(k+.5))).
+        let input: [f32; HCA_SAMPLES_PER_SUBFRAME] =
+            std::array::from_fn(|i| ((i * 7919 % 251) as f32 / 125.0 - 1.0) * 0.9);
+        let mut fast = input;
+        dct4(&mut fast);
+
+        let n = HCA_SAMPLES_PER_SUBFRAME as f64;
+        for (k, &value) in fast.iter().enumerate() {
+            let direct: f64 = input
+                .iter()
+                .enumerate()
+                .map(|(i, &x)| {
+                    x as f64
+                        * (std::f64::consts::PI / n * (i as f64 + 0.5) * (k as f64 + 0.5)).cos()
+                })
+                .sum::<f64>()
+                * 0.125;
+            assert!(
+                (value as f64 - direct).abs() < 1e-4,
+                "bin {k}: fast {value} vs direct {direct}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_encode_decode_fidelity() {
+        // Guards the transform/quantizer chain end to end: the decoded audio
+        // must track the source closely, not merely be non-empty.
+        fn roundtrip(source: &[f32], sample_rate: u32, channels: u32) -> Vec<f32> {
+            let mut encoder =
+                HcaEncoder::new(HcaEncoderConfig::new(sample_rate, channels)).unwrap();
+            let mut output = std::io::Cursor::new(Vec::new());
+            encoder.encode(source, &mut output).unwrap();
+            let mut decoder =
+                crate::hca::HcaDecoder::from_reader(std::io::Cursor::new(output.into_inner()))
+                    .unwrap();
+            decoder.decode_all().unwrap()
+        }
+
+        // Measured 72.9 dB (mono) and 44.7 dB (stereo, intensity-coded highs)
+        // at the default 256 kbps; the floors leave ~10 dB of headroom.
+        for (channels, floor_db) in [(1usize, 60.0), (2, 35.0)] {
+            let source = tone_mix(48_000, channels, 48_000);
+            let decoded = roundtrip(&source, 48_000, channels as u32);
+            assert_eq!(decoded.len(), source.len(), "{channels} ch length");
+            let snr = snr_db(&source, &decoded);
+            assert!(
+                snr > floor_db,
+                "{channels} ch SNR {snr:.2} dB below {floor_db} dB"
+            );
+        }
+    }
 
     fn make_test_wav(bits_per_sample: u16) -> Vec<u8> {
         let bytes_per_sample = usize::from(bits_per_sample / 8);

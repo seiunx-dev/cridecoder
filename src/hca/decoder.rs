@@ -818,10 +818,11 @@ impl ClHca {
     }
 
     fn read_mono_samples_16(&self, samples: &mut [i16]) {
-        for subframe in 0..HCA_SUBFRAMES {
-            let base = subframe * HCA_SAMPLES_PER_SUBFRAME;
-            for sample in 0..HCA_SAMPLES_PER_SUBFRAME {
-                samples[base + sample] = pcm_f32_to_i16(self.channel[0].wave[subframe][sample]);
+        let samples = &mut samples[..HCA_SUBFRAMES * HCA_SAMPLES_PER_SUBFRAME];
+        let (subframes, _) = samples.as_chunks_mut::<HCA_SAMPLES_PER_SUBFRAME>();
+        for (out, wave) in subframes.iter_mut().zip(&self.channel[0].wave) {
+            for (sample, &value) in out.iter_mut().zip(wave) {
+                *sample = pcm_f32_to_i16(value);
             }
         }
     }
@@ -863,8 +864,8 @@ impl ClHca {
         let mut idx = 0;
         for i in 0..HCA_SUBFRAMES {
             for j in 0..HCA_SAMPLES_PER_SUBFRAME {
-                for k in 0..self.channels as usize {
-                    samples[idx] = self.channel[k].wave[i][j];
+                for channel in &self.channel[..self.channels as usize] {
+                    samples[idx] = channel.wave[i][j];
                     idx += 1;
                 }
             }
@@ -941,14 +942,11 @@ impl ClHca {
             .enumerate()
             .take(self.channels as usize)
         {
-            for sf in 0..HCA_SUBFRAMES {
-                for s in 0..HCA_SAMPLES_PER_SUBFRAME {
-                    let fsample = self.channel[ch].wave[sf][s];
-                    let (sample_clips, sample_blanks) = sample_quality(fsample, SCALE);
-                    clips += sample_clips;
-                    blanks += sample_blanks;
-                    *channel_blank += sample_blanks;
-                }
+            for &fsample in self.channel[ch].wave.iter().flatten() {
+                let (sample_clips, sample_blanks) = sample_quality(fsample, SCALE);
+                clips += sample_clips;
+                blanks += sample_blanks;
+                *channel_blank += sample_blanks;
             }
         }
 

@@ -7,6 +7,7 @@
 
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
+use pyo3::types::PyBytes;
 
 use std::fs;
 use std::io::Cursor;
@@ -201,7 +202,8 @@ fn extract_acb_unique_bytes<'py>(
 ///
 /// Returns:
 ///     List of dicts ``{"name", "cue_id", "extension", "data"}`` where ``data``
-///     is WAV bytes for HCA tracks (``extension == "wav"``).
+///     is WAV bytes for HCA tracks (``extension == "wav"``). Cues that play
+///     the same waveform share one ``bytes`` object.
 #[pyfunction]
 #[pyo3(signature = (acb_data, key=None, threads=None))]
 fn decode_acb_to_wav_bytes<'py>(
@@ -211,19 +213,26 @@ fn decode_acb_to_wav_bytes<'py>(
     threads: Option<usize>,
 ) -> PyResult<Vec<Bound<'py, pyo3::types::PyDict>>> {
     let threads = resolve_threads(threads);
-    let tracks = py
-        .detach(|| {
-            acb::decode_acb_to_wav_to_memory_parallel(Cursor::new(acb_data), None, key, threads)
-        })
+    let (waveforms, cues) = py
+        .detach(|| acb::decode_acb_waveforms_to_memory(Cursor::new(acb_data), None, key, threads))
         .map_err(|e| PyRuntimeError::new_err(format!("ACB decode failed: {}", e)))?;
 
-    let mut out = Vec::with_capacity(tracks.len());
-    for track in tracks {
+    // One `bytes` per waveform, shared by its cues: `bytes` is immutable, so
+    // nothing is copied for a cue beyond the first. Each decoded buffer is
+    // freed as soon as it has been copied out.
+    let waveforms: Vec<(String, Bound<'py, PyBytes>)> = waveforms
+        .into_iter()
+        .map(|waveform| (waveform.extension, PyBytes::new(py, &waveform.data)))
+        .collect();
+
+    let mut out = Vec::with_capacity(cues.len());
+    for cue in cues {
+        let (extension, data) = &waveforms[cue.waveform];
         let dict = pyo3::types::PyDict::new(py);
-        dict.set_item("name", track.name)?;
-        dict.set_item("cue_id", track.cue_id)?;
-        dict.set_item("extension", track.extension)?;
-        dict.set_item("data", pyo3::types::PyBytes::new(py, &track.data))?;
+        dict.set_item("name", cue.name)?;
+        dict.set_item("cue_id", cue.cue_id)?;
+        dict.set_item("extension", extension)?;
+        dict.set_item("data", data)?;
         out.push(dict);
     }
     Ok(out)
@@ -427,13 +436,13 @@ fn decode_hca<'py>(
 ///     WAV file data as bytes
 #[pyfunction]
 #[pyo3(signature = (hca_data, key=None, subkey=None, threads=None))]
-fn decode_hca_bytes(
-    py: Python<'_>,
+fn decode_hca_bytes<'py>(
+    py: Python<'py>,
     hca_data: &[u8],
     key: Option<u64>,
     subkey: Option<u64>,
     threads: Option<usize>,
-) -> PyResult<Vec<u8>> {
+) -> PyResult<Bound<'py, PyBytes>> {
     let mut decoder = HcaDecoder::from_reader(Cursor::new(hca_data))
         .map_err(|e| PyRuntimeError::new_err(format!("Failed to parse HCA: {}", e)))?;
     if let Some(k) = key {
@@ -441,11 +450,33 @@ fn decode_hca_bytes(
     }
 
     let threads = resolve_threads(threads);
-    let mut wav_buf = Vec::new();
-    py.detach(|| decoder.decode_to_wav_parallel(&mut wav_buf, threads))
-        .map_err(|e| PyRuntimeError::new_err(format!("HCA decode failed: {}", e)))?;
+    let decode_failed = |e| PyRuntimeError::new_err(format!("HCA decode failed: {}", e));
 
-    Ok(wav_buf)
+    // A truncated or corrupt HCA: decode into a growing buffer, so the size
+    // its header claims is never allocated.
+    let Some(wav_len) = decoder.wav_len(hca_data.len() as u64) else {
+        let mut wav_buf = Vec::new();
+        py.detach(|| decoder.decode_to_wav_parallel(&mut wav_buf, threads))
+            .map_err(decode_failed)?;
+        return Ok(PyBytes::new(py, &wav_buf));
+    };
+
+    // Decode straight into the `bytes` object: no intermediate buffer to
+    // allocate and copy. The object is not visible to Python until it is
+    // returned, so it can be filled with the GIL released.
+    let mut written = 0;
+    let wav = PyBytes::new_with(py, wav_len, |buf| {
+        let mut unfilled: &mut [u8] = buf;
+        py.detach(|| decoder.decode_to_wav_parallel(&mut unfilled, threads))
+            .map_err(decode_failed)?;
+        written = wav_len - unfilled.len();
+        Ok(())
+    })?;
+    if written == wav_len {
+        Ok(wav)
+    } else {
+        Ok(PyBytes::new(py, &wav.as_bytes()[..written]))
+    }
 }
 
 /// Encode WAV data to HCA format.
