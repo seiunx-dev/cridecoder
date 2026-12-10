@@ -683,6 +683,26 @@ impl ChunkHeader {
     }
 }
 
+/// The outcome of reading a chunk prefix: the bytes the source had and the
+/// I/O error that cut the read short, if any.
+struct ChunkPrefix {
+    buf: [u8; CHUNK_PREFIX_LEN],
+    filled: usize,
+    result: io::Result<()>,
+}
+
+impl ChunkPrefix {
+    fn read<R: Read + Seek>(reader: &mut Reader<R>) -> Self {
+        let mut buf = [0u8; CHUNK_PREFIX_LEN];
+        let (filled, result) = reader.read_up_to(&mut buf);
+        ChunkPrefix {
+            buf,
+            filled,
+            result,
+        }
+    }
+}
+
 /// Read the chunk header at `chunk_start`, where the reader must be
 /// positioned. Returns `None` when fewer than 4 bytes (a signature) remain or
 /// the signature read fails, matching the old `while let Ok(sig)` loop;
@@ -692,8 +712,19 @@ fn read_chunk_header<R: Read + Seek>(
     reader: &mut Reader<R>,
     chunk_start: u64,
 ) -> Result<Option<ChunkHeader>, UsmError> {
-    let mut buf = [0u8; CHUNK_PREFIX_LEN];
-    let (filled, result) = reader.read_up_to(&mut buf);
+    parse_chunk_header(ChunkPrefix::read(reader), chunk_start)
+}
+
+/// Interpret a prefix read at `chunk_start`; see [`read_chunk_header`].
+fn parse_chunk_header(
+    prefix: ChunkPrefix,
+    chunk_start: u64,
+) -> Result<Option<ChunkHeader>, UsmError> {
+    let ChunkPrefix {
+        buf,
+        filled,
+        result,
+    } = prefix;
     if filled < 4 {
         return Ok(None);
     }
@@ -771,19 +802,31 @@ fn extract_usm_chunks_to_memory<R: Read + Seek>(
     let mut audio = if export_audio { Some(Vec::new()) } else { None };
 
     let mut chunk_start = here;
-    while let Some(chunk) = read_chunk_header(reader, chunk_start)? {
+    // The next chunk's prefix, when the previous payload read already took it.
+    let mut read_ahead: Option<ChunkPrefix> = None;
+    loop {
+        let prefix = match read_ahead.take() {
+            Some(prefix) => prefix,
+            None => ChunkPrefix::read(reader),
+        };
+        let Some(chunk) = parse_chunk_header(prefix, chunk_start)? else {
+            break;
+        };
         // Each stream emits its own #CONTENTS END; skip it and keep reading to
         // EOF. Breaking here truncates the longer stream (PyCriCodecs usm.py).
         if !chunk.contents_end {
             if &chunk.sig == b"@SFV" {
-                read_usm_chunk_into(reader, &chunk, vmask, None, &mut video)?;
+                read_ahead = read_usm_chunk_into(reader, &chunk, vmask, None, &mut video)?;
             } else if &chunk.sig == b"@SFA" {
                 if let Some(audio) = audio.as_mut() {
-                    read_usm_chunk_into(reader, &chunk, None, amask, audio)?;
+                    read_ahead = read_usm_chunk_into(reader, &chunk, None, amask, audio)?;
                 }
             }
         }
-        chunk_start = reader.seek(SeekFrom::Start(chunk.next_offset))?;
+        if read_ahead.is_none() {
+            reader.seek(SeekFrom::Start(chunk.next_offset))?;
+        }
+        chunk_start = chunk.next_offset;
     }
 
     let mut streams = vec![ExtractedUsmStream {
@@ -802,35 +845,83 @@ fn extract_usm_chunks_to_memory<R: Read + Seek>(
     Ok(streams)
 }
 
+/// Footer bytes a payload read may run through to reach the next chunk.
+/// Footers are padding (well under this); anything longer is skipped by a seek.
+const MAX_READ_THROUGH: usize = 0x1000;
+
 /// Read one chunk payload straight into the tail of `out` (single copy from
 /// the source, no intermediate buffer), de-masking in place when needed.
 ///
 /// The reader sits just past the chunk prefix, which already holds the first
 /// 13 payload bytes (`chunk.head`), so those are copied rather than re-read.
+///
+/// When the next chunk follows within [`MAX_READ_THROUGH`] bytes, the same
+/// read call also takes the footer and the next chunk's prefix, which is
+/// returned: the stream then costs one read per chunk and no seeks. The
+/// reader is left where reading that prefix would have left it. Otherwise
+/// returns `None` with the reader just past the payload.
 fn read_usm_chunk_into<R: Read + Seek>(
     reader: &mut Reader<R>,
     chunk: &ChunkHeader,
     vmask: Option<&VideoMask>,
     amask: Option<&AudioMask>,
     out: &mut Vec<u8>,
-) -> Result<(), UsmError> {
+) -> Result<Option<ChunkPrefix>, UsmError> {
     let start = out.len();
     let len = chunk.read_data_len();
     let from_head = len.min(chunk.head.len());
     out.extend_from_slice(&chunk.head[..from_head]);
-    if let Err(e) = reader.read_into_vec(len - from_head, out) {
-        out.truncate(start);
-        return Err(e.into());
+    let rest = len - from_head;
+
+    // Distance from the end of the payload (chunk offset 0x20 + len) to the
+    // next chunk (offset 8 + block size). `None` for a header that puts the
+    // next chunk inside this payload, and for a payload that ends inside the
+    // prefix already read.
+    let footer = len
+        .checked_add(0x18)
+        .and_then(|end| (chunk.block_size as usize).checked_sub(end))
+        .filter(|&footer| from_head == chunk.head.len() && footer <= MAX_READ_THROUGH);
+
+    let read_ahead = match footer {
+        Some(footer) => {
+            let base = out.len();
+            out.resize(base + rest + footer + CHUNK_PREFIX_LEN, 0);
+            let (filled, result) = reader.read_up_to(&mut out[base..]);
+            if filled < rest {
+                out.truncate(start);
+                // The payload itself is cut short: what `read_exact` reports.
+                let error = result.err().unwrap_or_else(|| {
+                    io::Error::new(io::ErrorKind::UnexpectedEof, "failed to fill whole buffer")
+                });
+                return Err(error.into());
+            }
+            let mut prefix = ChunkPrefix {
+                buf: [0u8; CHUNK_PREFIX_LEN],
+                filled: filled.saturating_sub(rest + footer),
+                result,
+            };
+            prefix.buf[..prefix.filled]
+                .copy_from_slice(&out[base + filled - prefix.filled..base + filled]);
+            out.truncate(start + len);
+            Some(prefix)
+        }
+        None => {
+            if let Err(e) = reader.read_into_vec(rest, out) {
+                out.truncate(start);
+                return Err(e.into());
+            }
+            None
+        }
+    };
+
+    if chunk.data_type == 0 {
+        if let Some(vmask) = vmask {
+            mask_video(&mut out[start..], vmask);
+        } else if let Some(amask) = amask {
+            mask_audio(&mut out[start..], amask);
+        }
     }
-    if chunk.data_type != 0 {
-        return Ok(());
-    }
-    if let Some(vmask) = vmask {
-        mask_video(&mut out[start..], vmask);
-    } else if let Some(amask) = amask {
-        mask_audio(&mut out[start..], amask);
-    }
-    Ok(())
+    Ok(read_ahead)
 }
 
 /// Process a chunk
@@ -1270,6 +1361,41 @@ mod tests {
         Ok((streams[0].data.clone(), streams[1].data.clone()))
     }
 
+    /// The in-memory loop as it was before a payload read also took the next
+    /// chunk's prefix: one read for the prefix, one for the payload, one seek.
+    fn seeking_chunks_memory(
+        data: &[u8],
+        vmask: Option<&VideoMask>,
+        amask: Option<&AudioMask>,
+    ) -> Result<(Vec<u8>, Vec<u8>), UsmError> {
+        let mut reader = Reader::new(std::io::Cursor::new(data));
+        let (mut video, mut audio) = (Vec::new(), Vec::new());
+        let mut chunk_start = 0;
+        while let Some(chunk) = read_chunk_header(&mut reader, chunk_start)? {
+            let out = match &chunk.sig {
+                b"@SFV" => Some(&mut video),
+                b"@SFA" => Some(&mut audio),
+                _ => None,
+            };
+            if let (false, Some(out)) = (chunk.contents_end, out) {
+                let start = out.len();
+                let len = chunk.read_data_len();
+                let from_head = len.min(chunk.head.len());
+                out.extend_from_slice(&chunk.head[..from_head]);
+                reader.read_into_vec(len - from_head, out)?;
+                if chunk.data_type == 0 {
+                    if let (b"@SFV", Some(m)) = (&chunk.sig, vmask) {
+                        mask_video(&mut out[start..], m);
+                    } else if let (b"@SFA", Some(m)) = (&chunk.sig, amask) {
+                        mask_audio(&mut out[start..], m);
+                    }
+                }
+            }
+            chunk_start = reader.seek(SeekFrom::Start(chunk.next_offset))?;
+        }
+        Ok((video, audio))
+    }
+
     fn new_chunks_writer(
         data: &[u8],
         vmask: Option<&VideoMask>,
@@ -1293,6 +1419,10 @@ mod tests {
         stream.extend(raw_chunk(b"@CUE", &lcg_fill(0x40), 0, 0)); // ignored
         stream.extend(raw_chunk(b"@SFV", b"#CONTENTS END===", 0, 2));
         stream.extend(raw_chunk(b"@SFA", &lcg_fill(0x250), 2, 0)); // after one end
+        stream.extend(raw_chunk(b"@SFV", &lcg_fill(0x60), MAX_READ_THROUGH, 0)); // longest footer read through
+        stream.extend(raw_chunk(b"@SFV", &lcg_fill(0x60), MAX_READ_THROUGH + 1, 0)); // footer skipped by seek
+        stream.extend(raw_chunk(b"@SFV", &lcg_fill(13), 0, 0)); // payload ends with the prefix
+        stream.extend(raw_chunk(b"@SFA", &lcg_fill(14), 1, 0));
         stream.extend(raw_chunk(b"@SFA", b"#CONTENTS END===", 0, 2));
 
         let masks: [(Option<&VideoMask>, Option<&AudioMask>); 2] =
@@ -1318,5 +1448,45 @@ mod tests {
             assert!(new_chunks_memory(&data, None, None).is_err(), "cut {cut}");
             assert!(new_chunks_writer(&data, None, None).is_err(), "cut {cut}");
         }
+
+        // The in-memory path reads each payload together with the next chunk's
+        // prefix: wherever the stream ends, it must agree with the seeking
+        // loop on the output, or on the error.
+        for (vm, am) in masks {
+            for cut in 0..=stream.len() {
+                let want = seeking_chunks_memory(&stream[..cut], vm, am);
+                let got = new_chunks_memory(&stream[..cut], vm, am);
+                match (want, got) {
+                    (Ok(want), Ok(got)) => assert!(want == got, "cut {cut}"),
+                    (Err(want), Err(got)) => {
+                        assert_eq!(want.to_string(), got.to_string(), "cut {cut}")
+                    }
+                    (want, got) => panic!(
+                        "cut {cut}: reference ok={}, in-memory ok={}",
+                        want.is_ok(),
+                        got.is_ok()
+                    ),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chunk_loop_handles_headers_that_overlap_the_payload() {
+        // Header + footer sizes below 0x18 put the next chunk inside this
+        // payload; the reader must go back to it rather than read through.
+        let mut overlapping = raw_chunk(b"@SFV", &lcg_fill(0x80), 0, 0);
+        overlapping[8..10].copy_from_slice(&0x10u16.to_be_bytes());
+        let mut stream = overlapping.clone();
+        stream.truncate(8 + 0x18 + 0x80 - 8); // next chunk starts 8 bytes early
+        stream.extend(raw_chunk(b"@SFA", &lcg_fill(0x30), 0, 0));
+        stream.extend(raw_chunk(b"@SFV", &lcg_fill(0x30), 4, 0));
+
+        // The 8-byte-longer payload of the first chunk overlaps the second.
+        stream[4..8].copy_from_slice(&((0x18 + 0x80 - 8) as u32).to_be_bytes());
+        let want = reference_chunks(&stream, None, None).unwrap();
+        assert_eq!(want.0.len(), 0x80 + 0x30);
+        assert_eq!(new_chunks_memory(&stream, None, None).unwrap(), want);
+        assert_eq!(new_chunks_writer(&stream, None, None).unwrap(), want);
     }
 }
