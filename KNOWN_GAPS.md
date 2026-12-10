@@ -69,16 +69,6 @@ the wrong sample in clHCA players.
 - **Why deferred:** no test sets encoder loop points and there is no clHCA-player
   check to validate a CRI-accurate pipeline against; encoding is not on the pjsk path.
 
-### MDCT is O(N²) — `src/hca/encoder.rs`
-`mdct_transform` computes the forward DCT-IV as a naive double loop (`cos()` per (n,k)
-pair, ~16384 calls/subframe). It is mathematically correct (round-trips), just slow. The
-**decoder** side (`imdct.rs`) already uses a factorized DCT-IV with precomputed
-`SIN_TABLES`/`COS_TABLES`; the encoder could reuse the same approach (O(N log N)).
-- **Impact:** encoding speed only. Decoding (the pjsk path) is unaffected.
-- **Why deferred:** bit-sensitive rewrite; the existing round-trip tests only assert
-  non-empty output, so a proper encode→decode→compare-to-input fidelity test should be
-  added as a guard before changing it.
-
 ## Intentionally not changed
 
 ### ms_stereo permissiveness — `src/hca/decoder.rs`

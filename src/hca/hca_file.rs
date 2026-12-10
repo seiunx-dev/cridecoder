@@ -435,28 +435,76 @@ impl<R: Read + Seek> HcaDecoder<R> {
         header
     }
 
+    /// Size in bytes of the WAV that `decode_to_wav` / `decode_to_wav_parallel`
+    /// produce for this file: 44-byte header, the trimmed 16-bit PCM, and the
+    /// `smpl` chunk when the HCA loops. Lets callers size an output buffer
+    /// exactly instead of growing it while decoding.
+    ///
+    /// `input_len` is the size of the HCA being read. Returns `None` when
+    /// that is too short to hold the blocks the header declares: such a file
+    /// fails to decode, and its header must not be trusted with an allocation.
+    pub(crate) fn wav_len(&self, input_len: u64) -> Option<usize> {
+        let encoded_len = self.info.header_size as u64
+            + self.info.block_count as u64 * self.info.block_size as u64;
+        if input_len < encoded_len {
+            return None;
+        }
+        let pcm_bytes = usize::try_from(self.total_valid_samples())
+            .ok()?
+            .checked_mul(self.info.channel_count as usize * 2)?;
+        let smpl_len = if self.info.loop_enabled { 68 } else { 0 };
+        pcm_bytes.checked_add(44 + smpl_len)
+    }
+
     /// Decode the entire file to 16-bit WAV stream
     pub fn decode_to_wav<W: Write>(&mut self, w: &mut W) -> Result<(), HcaDecoderError> {
+        /// Blocks decoded between writes. One `write_all` per block is one
+        /// syscall per 4 KiB when `w` is an unbuffered `File`; batching makes
+        /// that one per 64 KiB (stereo) without an extra copy, since blocks
+        /// decode straight into the batch buffer.
+        const BATCH_BLOCKS: usize = 16;
+
         self.reset();
 
         let total_samples = self.total_valid_samples() as usize;
-        let total_pcm_bytes = total_samples * self.info.channel_count as usize * 2;
+        let channels = self.info.channel_count as usize;
+        let total_pcm_bytes = total_samples * channels * 2;
 
         // Optional WAV sampler (smpl) chunk carrying the HCA loop region.
         let smpl_chunk = self.loop_smpl_chunk();
 
         w.write_all(&self.wav_header(total_pcm_bytes, smpl_chunk.len()))?;
 
-        let frame_len = self.info.samples_per_block * self.info.channel_count as usize;
-        let mut data_buf = vec![0u8; frame_len * 2];
-
-        self.decode_to_pcm16_chunks(|pcm| {
-            if pcm.len() > frame_len {
-                return Err(HcaDecoderError::InvalidSampleRange);
+        let frame_len = self.info.samples_per_block * channels;
+        let mut pcm = vec![0i16; frame_len * BATCH_BLOCKS];
+        // Only big-endian targets byte-swap through the scratch buffer.
+        let mut scratch = vec![
+            0u8;
+            if cfg!(target_endian = "big") {
+                pcm.len() * 2
+            } else {
+                0
             }
-            write_pcm_i16_le(w, pcm, &mut data_buf)?;
-            Ok(())
-        })?;
+        ];
+        let mut filled = 0;
+
+        loop {
+            if pcm.len() - filled < frame_len {
+                write_pcm_i16_le(w, &pcm[..filled], &mut scratch)?;
+                filled = 0;
+            }
+            match self.decode_frame_i16(&mut pcm[filled..filled + frame_len]) {
+                Ok(sample_frames) => filled += sample_frames * channels,
+                Err(HcaDecoderError::Eof) => break,
+                Err(e) => {
+                    // Everything decoded before the bad block still reaches
+                    // the writer, as it did when each block was written alone.
+                    write_pcm_i16_le(w, &pcm[..filled], &mut scratch)?;
+                    return Err(e);
+                }
+            }
+        }
+        write_pcm_i16_le(w, &pcm[..filled], &mut scratch)?;
 
         if !smpl_chunk.is_empty() {
             w.write_all(&smpl_chunk)?;
