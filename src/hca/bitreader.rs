@@ -228,6 +228,10 @@ impl<'a> BitReader<'a> {
 pub struct BitWriter {
     data: Vec<u8>,
     position: usize,
+    /// Bits written but not yet forming a whole byte, right-aligned. Always
+    /// fewer than 8 between calls, so a 32-bit write never overflows it.
+    acc: u64,
+    acc_bits: u32,
 }
 
 impl BitWriter {
@@ -235,28 +239,41 @@ impl BitWriter {
         Self {
             data: vec![0; capacity],
             position: 0,
+            acc: 0,
+            acc_bits: 0,
         }
     }
 
+    /// Append the low `bits` bits of `value`, MSB first. Bits past the end of
+    /// the buffer are dropped but still advance `position`.
     pub fn write(&mut self, value: u32, bits: usize) {
         if bits == 0 || bits > 32 {
             return;
         }
 
-        for i in 0..bits {
-            let bit = (value >> (bits - 1 - i)) & 1;
-            let byte_idx = self.position / 8;
-            let bit_idx = 7 - (self.position % 8);
+        let width = bits as u32;
+        self.acc = (self.acc << width) | (value as u64 & ((1u64 << width) - 1));
+        self.acc_bits += width;
 
-            if byte_idx < self.data.len() {
-                if bit != 0 {
-                    self.data[byte_idx] |= 1 << bit_idx;
-                } else {
-                    self.data[byte_idx] &= !(1 << bit_idx);
-                }
+        // Whole bytes go out in one store each instead of one branch per bit.
+        let mut byte_idx = self.position >> 3;
+        while self.acc_bits >= 8 {
+            self.acc_bits -= 8;
+            if let Some(slot) = self.data.get_mut(byte_idx) {
+                *slot = (self.acc >> self.acc_bits) as u8;
             }
-            self.position += 1;
+            byte_idx += 1;
         }
+        self.acc &= (1u64 << self.acc_bits) - 1;
+
+        // Keep `data` current for readers: the pending bits sit left-aligned
+        // in their byte, with the not-yet-written low bits zero.
+        if self.acc_bits > 0 {
+            if let Some(slot) = self.data.get_mut(byte_idx) {
+                *slot = (self.acc << (8 - self.acc_bits)) as u8;
+            }
+        }
+        self.position += bits;
     }
 
     pub fn data(&self) -> &[u8] {

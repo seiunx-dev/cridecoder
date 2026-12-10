@@ -97,6 +97,8 @@ def decode_acb_to_wav_bytes(
     Returns a list of dicts ``{"name", "cue_id", "extension", "data"}`` where
     ``data`` is WAV ``bytes`` for HCA tracks (``extension == "wav"``); non-HCA
     tracks are returned verbatim. Encrypted ACBs only need the global ``key``.
+    A waveform played by several cues is decoded once, and those cues share
+    one ``bytes`` object.
     """
     ...
 
